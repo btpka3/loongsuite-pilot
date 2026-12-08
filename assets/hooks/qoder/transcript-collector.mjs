@@ -1178,7 +1178,10 @@ export class QoderTranscriptCollector {
         { fallbackCount: ++this.subagentParentFallbacks });
       // An adapter's turn record stays authoritative. Otherwise the owning Hook
       // observation carries this turn's caller context, which beats a local id.
-      const upstream = record.parent_span_id ? null : parseUpstreamTraceparent(context?.upstreamTraceparent);
+      // Ambient caller context is only adopted while upstream linking is on.
+      const linkingEnabled = loadHookRuntimeConfig(this.dataDir).upstreamLink.enabled === true;
+      const upstream = linkingEnabled && !record.parent_span_id
+        ? parseUpstreamTraceparent(context?.upstreamTraceparent) : null;
       if (upstream) {
         record.trace_id = upstream.traceId;
         record.parent_span_id = upstream.spanId;

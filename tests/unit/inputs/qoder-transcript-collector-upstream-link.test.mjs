@@ -1,0 +1,88 @@
+import { beforeEach, afterEach, describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { QoderTranscriptCollector } from '../../../assets/hooks/qoder/transcript-collector.mjs';
+import { publishQoderWakeup } from '../../../assets/hooks/qoder/hook-wakeup.mjs';
+
+const base = Date.UTC(2026, 9, 31);
+const upstreamTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+const upstreamSpanId = '00f067aa0ba902b7';
+const traceparent = `00-${upstreamTraceId}-${upstreamSpanId}-01`;
+
+let dataDir;
+let transcript;
+let collector;
+let state;
+let clock;
+
+const progress = (name, ms) => ({ type: 'progress', timestamp: new Date(base + ms).toISOString(), data: { hookEvent: name } });
+const turnRows = () => [
+  progress('UserPromptSubmit', 0),
+  { type: 'user', uuid: 'user-0', timestamp: new Date(base + 10).toISOString(), message: { role: 'user', content: 'prompt 0' } },
+  { type: 'assistant', uuid: 'answer-0', timestamp: new Date(base + 300).toISOString(), message: {
+    id: 'response-0', role: 'assistant', model: 'synthetic-model',
+    content: [{ type: 'text', text: 'answer 0' }], stop_reason: 'end_turn' } },
+  progress('Stop', 400),
+];
+
+async function collect() {
+  const batch = await collector.collect(state);
+  state = batch.state;
+  return batch;
+}
+
+async function settle() {
+  const first = await collect();
+  clock += 6000;
+  const second = await collect();
+  return [...first.records, ...second.records];
+}
+
+async function turnRecordWithAmbientTraceparent() {
+  fs.writeFileSync(transcript, turnRows().map(row => JSON.stringify(row)).join('\n') + '\n');
+  expect(publishQoderWakeup({ session_id: 'session', transcript_path: transcript, hook_event_name: 'Stop', cwd: '/tmp/test' },
+    { dataDir, agentId: 'qoder-cn' })).toBe(true);
+  const records = await settle();
+  return records.find(row => row['event.name'] === 'other');
+}
+
+beforeEach(() => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qoder-upstream-link-'));
+  transcript = path.join(dataDir, 'transcript.jsonl');
+  clock = Date.now();
+  state = {};
+  collector = new QoderTranscriptCollector({ dataDir, agentId: 'qoder-cn', now: () => clock });
+  delete process.env.AGENT_DATA_COLLECTION_CONFIG;
+  delete process.env.LOONGSUITE_PILOT_UPSTREAM_LINK;
+  process.env.TRACEPARENT = traceparent;
+});
+
+afterEach(() => {
+  collector.stop();
+  fs.rmSync(dataDir, { recursive: true, force: true });
+  delete process.env.TRACEPARENT;
+  delete process.env.LOONGSUITE_PILOT_UPSTREAM_LINK;
+});
+
+describe('qoder turn caller context', () => {
+  it('leaves the turn independent when upstream linking is disabled', async () => {
+    const turn = await turnRecordWithAmbientTraceparent();
+    expect(turn.trace_id).not.toBe(upstreamTraceId);
+    expect(turn.parent_span_id).toBeUndefined();
+  });
+
+  it('adopts the ambient traceparent when upstream linking is enabled', async () => {
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ upstreamLink: { enabled: true } }));
+    const turn = await turnRecordWithAmbientTraceparent();
+    expect(turn.trace_id).toBe(upstreamTraceId);
+    expect(turn.parent_span_id).toBe(upstreamSpanId);
+  });
+
+  it('honours the LOONGSUITE_PILOT_UPSTREAM_LINK override', async () => {
+    process.env.LOONGSUITE_PILOT_UPSTREAM_LINK = '1';
+    const turn = await turnRecordWithAmbientTraceparent();
+    expect(turn.trace_id).toBe(upstreamTraceId);
+    expect(turn.parent_span_id).toBe(upstreamSpanId);
+  });
+});
