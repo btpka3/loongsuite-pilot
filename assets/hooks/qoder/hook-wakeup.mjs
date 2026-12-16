@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { decodePayload } from '../shared/decode-payload.mjs';
 import { collectResourceAttributesFromEnv, parseSpanAttributesFromEnv } from '../shared/resource-context.mjs';
-import { recordUpstreamContextOnce } from '../shared/upstream-context.mjs';
+import { recordUpstreamContextOnce, parseUpstreamTraceparent } from '../shared/upstream-context.mjs';
 
 export const MAX_WAKEUP_BYTES = 16 * 1024;
 export const MAX_WAKEUPS_PER_SOURCE = 128;
@@ -184,6 +184,9 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   const key = qoderSourceKey(sessionId, transcriptPath);
   const directory = path.join(root, key);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  // Only this Hook subprocess inherits the caller's TRACEPARENT for this turn;
+  // the long-lived collector cannot read it from its own environment.
+  const upstream = subagentId ? null : parseUpstreamTraceparent(process.env.TRACEPARENT);
   const workspaceRoots = repositoryScoped ? qoderWorkspaceRoots(payload.workspace_dirs) : undefined;
   const record = {
     schema: 1, key, agentId, sessionId, transcriptPath, event,
@@ -198,6 +201,10 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
     ...(stat ? { inode: stat.ino } : {}),
     ...(field(payload.cwd) ? { cwd: payload.cwd } : {}),
     ...(payload.parent_business_info?.product === 'app' ? { desktop: true } : {}),
+    // Deliberately not gated by repositoryScoped/appDatabase like the identity
+    // fields below: this is the only per-turn carrier of the caller context, and
+    // repository-scoped discovery publishes only terminal events.
+    ...(upstream ? { upstreamTraceparent: process.env.TRACEPARENT.trim() } : {}),
     ...(!repositoryScoped && !appDatabase && userIdentity ? { userIdentity } : {}),
     ...(!repositoryScoped && !appDatabase && Number.isSafeInteger(payload.legacy_trigger_line) && payload.legacy_trigger_line >= 0
       ? { legacyTriggerLine: payload.legacy_trigger_line } : {}),
@@ -218,7 +225,7 @@ export function publishQoderWakeup(payload, { dataDir, agentId, userIdentity, re
   // coalesce; different lifecycle facts/identities retain their own record.
   const context = crypto.createHash('sha256').update(JSON.stringify([
     record.userIdentity, record.desktop, record.cwd, record.spanAttributes, record.resourceAttributes,
-    record.legacyTriggerLine, record.requestSetId,
+    record.legacyTriggerLine, record.requestSetId, record.upstreamTraceparent,
     ...(appDatabase ? [true] : []),
     ...(repositoryScoped ? [record.repositoryScoped, record.workspaceRoots] : []),
   ])).digest('hex').slice(0, 24);

@@ -12,6 +12,7 @@ import {
 } from '../qoder-hook-processor.mjs';
 import { loadHookRuntimeConfig, applyHookContentPolicy, sanitizeObject } from '../agent-event-normalizer.mjs';
 import { isLinkedWorktreeOf } from '../shared/repository-allowlist.mjs';
+import { parseUpstreamTraceparent } from '../shared/upstream-context.mjs';
 import { qoderWakeupRoot, qoderSourceKey, canonicalSourcePath, MAX_WAKEUP_BYTES, MAX_WAKEUPS_PER_SOURCE, withQoderWakeupLock,
   qoderWorkspaceRoots } from './hook-wakeup.mjs';
 import { QoderSubagentLinks, QODER_DELEGATIONS_KEY, qoderTurnId, qoderDigest, qoderTaskNotification } from './subagent-links.mjs';
@@ -1265,8 +1266,11 @@ export class QoderTranscriptCollector {
     // for both boundaries and messages so these cannot create an empty Turn
     // or leak into the next model request when a turn is still being drained.
     const content = value.rows.filter(row => isMessage(row) && !isControlUserRow(row));
-    if (scope) checkpoint.turnId ??= qoderTurnId(this.agentId, source, checkpoint, prompt);
-    else await this.prepareWork(source, checkpoint, prompt);
+    // Both paths need prepareWork: a resolved repository scope only proves the
+    // Turn identity, while the per-turn caller context is adopted inside it.
+    // Skipping it here would make upstream linking inert exactly when repository
+    // scoping is on, which is the deployment that asks for cross-system traces.
+    await this.prepareWork(source, checkpoint, prompt, productContext);
     if (earlyRecords) this.emitInvokes(source, contexts, checkpoint, value, earlyRecords, endOffset, true, productContext ?? null);
     const turnId = checkpoint.turnId;
     const boundaries = buildLlmBoundaries([], content);
@@ -1339,7 +1343,20 @@ export class QoderTranscriptCollector {
         terminal['gen_ai.response.finish_reasons'] = ['cancelled'];
       }
     }
-    return scope ? records : this.links.decorate(source, checkpoint, value.rows, records, true);
+    if (!scope) return this.links.decorate(source, checkpoint, value.rows, records, true);
+    // Repository-scoped Turns skip subagent linking, but they still have to carry the
+    // trace context this Turn resolved. Linking is the only place that writes it onto
+    // records, so skipping it outright would drop the caller's trace for exactly the
+    // deployment that asked for cross-system linkage.
+    if (checkpoint.traceContext) {
+      for (const record of records) {
+        record.trace_id = checkpoint.traceContext.traceId;
+        if (record['event.name'] === 'other' && checkpoint.traceContext.parentSpanId) {
+          record.parent_span_id = checkpoint.traceContext.parentSpanId;
+        }
+      }
+    }
+    return records;
   }
 
   async resolveTurnRepository(policy, source, contexts, checkpoint, rows, prompt, endOffset) {
@@ -1415,7 +1432,7 @@ export class QoderTranscriptCollector {
       ? { repo: effectiveRepo, roots: effectiveScope.workspace_roots, context: stops.at(-1) } : undefined;
   }
 
-  async prepareWork(source, checkpoint, prompt) {
+  async prepareWork(source, checkpoint, prompt, context) {
     if (!prompt) return;
     checkpoint.turnId ??= qoderTurnId(this.agentId, source, checkpoint, prompt);
     if (/^[0-9a-f]{32}$/.test(checkpoint.traceContext?.traceId ?? '')
@@ -1450,6 +1467,19 @@ export class QoderTranscriptCollector {
       if (!source.subagentId) await this.resolveTraceContext?.([record]);
       else if (prompt.isDelegatedTask) this.report(source.key, 'subagent-parent-unavailable-independent',
         { fallbackCount: ++this.subagentParentFallbacks });
+      // An adapter's turn record stays authoritative. Otherwise the owning Hook
+      // observation carries this turn's caller context, which beats a local id.
+      // Ambient caller context is opt-in: the same switch that gates the trace
+      // linker in the orchestrator gates this fallback, so a disabled
+      // deployment never reparents a turn under an ambient TRACEPARENT.
+      const linkingEnabled = (this.runtimeConfig ?? loadHookRuntimeConfig(this.dataDir))
+        .upstreamLink.enabled === true;
+      const upstream = linkingEnabled && !record.parent_span_id
+        ? parseUpstreamTraceparent(context?.upstreamTraceparent) : null;
+      if (upstream) {
+        record.trace_id = upstream.traceId;
+        record.parent_span_id = upstream.spanId;
+      }
       checkpoint.traceContext = { traceId: record.trace_id, ...(record.parent_span_id ? { parentSpanId: record.parent_span_id } : {}) };
       delete checkpoint.incoming;
     }
@@ -1632,7 +1662,8 @@ export class QoderTranscriptCollector {
         }
         if (prompt) checkpoint.hasUser = true;
         if (!repositoryScoped && row && this.links.calls(source, row).length) {
-          await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt));
+          await this.prepareWork(source, checkpoint, value.rows.find(isRealUserPrompt),
+            this.contextFor(source, contexts, checkpoint, line.end));
           this.links.register(source, checkpoint, row);
           checkpoint.traceContextLocked = true;
         }

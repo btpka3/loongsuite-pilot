@@ -26,6 +26,8 @@ Qoder IDE 使用独立子 `sessionId`，其 transcript 没有 CLI sidechain 的 
 
 早发 invoke 与完整 turn 共用 requestSetId / 字节水位选择 Hook 上下文。同一原生 session 中排队的后续业务调用，不得覆盖先前委派的身份或自定义属性。Span ID 对重复/缺失的 step key 使用确定性出现序号，兼容同一步多次 LLM 与 response-only fallback；真实委派工具的预留 ID 保持不变。
 
+只有逐轮的 Hook 子进程继承调用方注入的 `TRACEPARENT`，常驻 collector 自己的环境里没有本轮上下文。因此唤醒元数据携带校验过的 traceparent；在启用上游关联（`upstreamLink.enabled`）时，每一轮都挂到它自己的调用方 Span 下，而不是只有首轮生效、后续轮次退回本地生成的 Trace ID；未启用时各轮保持独立，不采纳环境中的 traceparent。适配层写入的 turn 关联记录仍然优先；子执行沿用原生委派上下文，不消费主 session 的关联记录。
+
 ## 日志语义
 
 | 事实 | 输出 |
