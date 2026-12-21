@@ -4,6 +4,23 @@
 
 本文说明如何选择 Pilot 要采集哪些 AI Coding Agent，以及配置采集和数据脱敏。
 
+## Hermes 多 Profile / 多机器人
+
+飞书、Telegram 等 Bot 是消息入口，Profile 是处理消息的 Hermes 实例：每个 Profile 有自己的
+角色设定、记忆、会话和机器人配置。多个 Profile 可以由同一个 Hermes Gateway 服务；它们不是彼此的子 Agent。
+
+Pilot 仍用原生目录插件。给定 Hermes 安装根（`HERMES_HOME`，默认 `~/.hermes`），Pilot 为默认
+Profile 和该根下 `profiles/<name>` 的有效本地 Profile 分别复制并用 Hermes CLI 启用插件。
+已有 Profile 在部署时检查；新建 Profile 可用 `loongsuite-pilot deploy --require hermes-agent` 立即补装，
+也可等启用的 Hook Watchdog 检查。显式把 `HERMES_HOME` 指向一个命名 Profile 时，保持只部署该目录。
+失效/已删除、空壳与符号链接 Profile 不会被当作有效目录；失败按 Profile 报告，不阻塞其他 Profile。
+如果共享 Gateway 已加载旧插件，更新后需要重启 Gateway 才会替换进程内的 observer；Pilot 不主动重启业务。
+
+事件和 OTLP Trace 记录 `agent.hermes.profile`（例如 `default`、`support`），通常同时把
+`gen_ai.agent.name` 显示为 `hermes:default`、`hermes:support`。显式设置 `AGENTTEAMS_WORKER_NAME`
+时仍保留该自定义名称，按 Profile 筛选请用 `agent.hermes.profile`。`gen_ai.session.id`、
+`gen_ai.agent.id` 和服务名不因 Profile 命名而改变；不会上报 Profile 路径或机器人凭据。
+
 ## Hermes TTFT
 
 对于 Hermes 的 OpenAI 兼容流式 Chat Completions 请求，Pilot 从
@@ -101,6 +118,7 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 | OpenClaw | `openclaw` | 注入插件，支持 OpenClaw 2026.3.8 及以上版本；自动适配新旧 Hook，5.12 之前的模型调用时间为推定值。 |
 | OpenCode | `opencode` | 插件注入。 |
 | Pi Coding Agent | `pi-coding-agent` | 注入 Pi Extension，采集 LLM 与工具生命周期事件。检测路径和 `settings.json` 遵循 Pi 官方的 `PI_CODING_AGENT_DIR`（默认 `~/.pi/agent`）。 |
+| trae-agent | `trae-agent` | 轮询原生 trajectory JSON，采集 LLM、工具、Token 以及成功和失败生命周期。 |
 | Qoder | `qoder` | Hook 集成。 |
 | Qoder CN | `qoder-cn` | Hook 集成。 |
 | Qoder for JetBrains | `qoder-jetbrains` | 部署/检测专用 ID。`agent-control.json` 中采集开关为 `qoder`；输出记录使用 `qoder-idea`。 |
@@ -109,7 +127,7 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 | Qoder Work CN | `qoder-work-cn` | Hook 和本地数据源。 |
 | Qwen Code CLI | `qwen-code-cli` | Hook 集成；Stop 时解析 qwen-code transcript JSONL。 |
 | Qwen Work CN | `qwen-work-cn` | Hook 和本地数据源。 |
-| Antigravity App / 新 IDE | `antigravity` | 共用 `~/.gemini/antigravity` 下的本地只读 SQLite 和 transcript。文件变动唤醒增量采集，默认每 30 秒兜底扫描，需 `node:sqlite`（Node.js >= 22.13 / >= 23.4）。 |
+| Antigravity App / 新 IDE | `antigravity` | 共用 `~/.gemini/antigravity` 下的本地只读 SQLite 和 transcript。文件通知唤醒状态检查。仅元数据变化或空 WAL 的出现和消失不会触发读库。默认每 30 秒兜底扫描，需 `node:sqlite`（Node.js >= 22.13 / >= 23.4）。 |
 | Antigravity CLI (`agy`) | `antigravity-cli` | 独立读取 `~/.gemini/antigravity-cli` 下的本地 SQLite 和 transcript，使用相同的文件唤醒和兜底扫描机制。 |
 | TRAE CN | `trae-cn` | Pilot 在 `~/.trae-cn/hooks.json` 注册用户级 IDE Hook，并在能将本地 Hub 记录关联到模型响应时上报 Token 用量。设置 `agents.trae-cn.captureMessageContent=false` 可关闭正文采集。 |
 | Wukong | `wukong` | 运行时自动发现并通过本地 `wukong-cli` 进行 CLI API 轮询；它不是 `agents.d` 安装选择项。 |
@@ -121,6 +139,18 @@ Provider 和 Token；事件标记为 `agent_turn` 观察范围，并省略缺失
 
 Windows 验证使用安装后的 Pilot 产物，在 `PATH` 中没有 Node 的情况下从安装器固定的
 `node-bin` 解析 Node，并用真实 WorkBuddy transcript 通过严格 JSONL 校验。
+
+## Qoder 和 Qoder CN 的会话文件暂时缺失
+
+Pilot 保留原采集进度，下次轮询到该来源时正常重试。若文件持续缺失，最多退避 60 秒，到期后在下次轮询到该来源时重试。Hook 事件目录发生变化、有 App 通知或优先查找父会话时，立即跳过等待。每个采集器在 5 分钟内最多记录一条文件缺失警告，`source` 是其中一个样本，`occurrences` 表示自上次警告以来检查失败的次数。
+
+## Antigravity 的会话进度
+
+Pilot 根据 SQLite 中的会话类型、父引用和步骤记录识别继承历史。`/fork`（别名 `/branch`）创建的分支会保留独立进度。即使多次分支，Pilot 也只采集该分支新增的对话和用量。`/rewind` 写入的同会话引用不会单独触发历史过滤。无法确认分支边界时，Pilot 按普通会话读取。
+
+`/btw` 侧问答还需要匹配原生分支标记。CLI 关闭临时会话后，Pilot 会在下次成功扫描目录时回收对应进度。若临时库在首次读取前已被删除，侧问答可能无法采到。
+
+大会话的去重记录会在下一次成功保存 `input-state.json` 时自动迁移到版本 2，内容相同的历史页只存一份，各会话的采集位置独立。旧版 Pilot 无法读取版本 2，计划回退时请在升级前停服备份状态文件。恢复旧备份可能会重新采集备份后的数据。
 
 ## WorkBuddy 国内版与国际版
 
@@ -146,6 +176,48 @@ Codex 使用 transcript 作为采集事实源。Pilot 通过轻量的
 `CODEX_HOME`（包括编排器为单个任务创建的独立目录），并采集该 session
 根目录下最近活跃的 rollout 文件。`Stop` 仅作为尽力而为的唤醒信号，
 目录发现不依赖它。
+
+## trae-agent trajectory 采集
+
+安装器检测到 `trae-cli` 可执行文件时才安装采集器。通过虚拟环境使用时，先激活该环境再安装 Pilot。若先安装 Pilot、后安装 trae-agent，重新运行 Pilot 安装器即可补装。
+
+Pilot 轮询 trae-agent 原生的 `trajectory*.json` 文件，并将每次运行转换为
+ENTRY → AGENT → STEP → LLM/TOOL span。trae-agent 默认把 trajectory 写到
+其当前工作目录下的 `trajectories/`，Pilot 默认监听
+`~/.trae-agent/trajectories`。如果在项目目录运行 `trae-cli`，可在
+`config.json` 中指定项目的绝对路径：
+
+```json
+{ "listeners": { "trae-agent-trajectory": { "workspaceRoot": "/absolute/project" } } }
+```
+
+此时 Pilot 监听该项目下的 `trajectories/`。若通过 `--working-dir` 指定了其他项目，
+请将 `workspaceRoot` 指向实际工作区，并用 `trajectoryDir` 或 `trajectoryFile`
+指定原生文件的位置。未配置项目时，也可以使用 CLI 的 `--trajectory-file`
+将输出写到默认监听目录：
+
+```bash
+mkdir -p "$HOME/.trae-agent/trajectories"
+trae-cli interactive --trajectory-file "$HOME/.trae-agent/trajectories/trajectory.json"
+```
+
+也可以在 `config.json` 中将
+`listeners["trae-agent-trajectory"].trajectoryDir` 设置为 trae-agent 实际使用的
+绝对目录。原生快照不记录工作区，因此启用工作区排除规则时，必须提供
+`workspaceRoot`。这个配置由操作者确认每个采集文件里的运行都属于该工作区。
+交互模式可以在不同提示间切换工作目录，写入已绑定工作区的文件时请固定工作目录，
+不同工作区的运行使用各自的文件或目录。
+
+采集和待导出 trace 回放前，Pilot 会检查解析后的文件路径和声明的工作区。
+启用排除规则时，缺少任一路径的旧待导出运行会被丢弃。Pilot 首次发现目录时会回放
+已有的匹配文件，并按逻辑 run 隔离 checkpoint。
+如果未配置顶层精确 `serviceName`，最终上报服务名为
+`<serviceNamePrefix>-trae-agent`。
+
+Pilot 分批处理发生变化的文件，并跳过超过 64 MiB 的快照。批量调用时宜为
+每次运行保留独立文件。交互模式若在首次轮询前覆盖旧文件，Pilot 无法恢复该轮。
+已结束但在首个模型响应前失败的运行会按记录的时间上报 ENTRY → AGENT 失败链路，
+其中没有模型 span。
 
 <a id="codebuddy-cn-ide"></a>
 
